@@ -91,21 +91,87 @@ DB_CONFIG = {
     'tabla': TABLA_SQL
 }
 
-# Diccionario de IDs de productos
+# Configuración del cooler
+COOLER_ID = 10
+
+# Diccionario de IDs de productos (formato: nombre_modelo -> (product_id, product_name_display))
 PRODUCT_ID_MAP = {
-    "danup_envase": 1,
-    "danonino": 2,
-    "bonafont": 3,
-    "danette_natilla": 4,
-    "activia": 5,
-    "objeto_no_identificado": 6,
-    "dany_fresa": 7,
-    "dany_gelatina": 8,
-    "objects": 9
+    "danup_envase": (205471, "DANUP_ENVASE"),
+    "danonino": (205473, "DANONINO_POUCH_FRESA_70"),
+    "bonafont": (205474, "BONAFONT"),
+    "danette_natilla": (205475, "DANETTE_NATILLA"),
+    "activia": (205476, "ACTIVIA"),
+    "objeto_no_identificado": (205477, "OBJETO_NO_IDENTIFICADO"),
+    "dany_fresa": (205478, "DANY_FRESA"),
+    "dany_gelatina": (205479, "DANY_GELATINA"),
+    "objects": (205480, "OBJECTS")
 }
 
 # Número máximo de trabajadores para procesamiento paralelo
 MAX_WORKERS = 4
+
+
+def format_stock_results(resultados, event_timestamp):
+    """
+    Formatea los resultados de detección de stock para enviar a stock_check_dev.
+
+    Args:
+        resultados: dict con los resultados de clasificación por imagen
+        event_timestamp: timestamp del evento (formato: YYYYMMDD_HHMMSS)
+
+    Returns:
+        list: Lista de payloads formateados para stock_check_dev
+    """
+    # Generar event_id numérico desde el timestamp (formato: YYYYMMDDHHMMSS)
+    event_id = int(event_timestamp.replace("_", ""))
+
+    # Agregar los conteos por producto de todas las imágenes
+    conteo_total = {}
+    for nombre_archivo, datos in resultados.items():
+        for producto, cantidad in datos.get('conteo', {}).items():
+            if producto in PRODUCT_ID_MAP:
+                if producto not in conteo_total:
+                    conteo_total[producto] = 0
+                conteo_total[producto] += cantidad
+
+    # Generar record_timestamp en formato ISO
+    try:
+        dt = datetime.strptime(event_timestamp, "%Y%m%d_%H%M%S")
+        record_timestamp = dt.strftime("%Y-%m-%dT%H:%M:%S")
+        year = dt.year
+        month = dt.month
+        day = dt.day
+    except ValueError:
+        dt = datetime.now()
+        record_timestamp = dt.strftime("%Y-%m-%dT%H:%M:%S")
+        year = dt.year
+        month = dt.month
+        day = dt.day
+
+    # Generar un payload por cada producto detectado
+    payloads = []
+    for producto, stock_detected in conteo_total.items():
+        if producto in PRODUCT_ID_MAP:
+            product_id, product_name = PRODUCT_ID_MAP[producto]
+
+            payload = {
+                "table_name": "stock_check_dev",
+                "cooler_id": COOLER_ID,
+                "event_id": event_id,
+                "product_id": product_id,
+                "product_name": product_name,
+                "record_timestamp": record_timestamp,
+                "stock_detected": stock_detected,
+                "stock_estimated": 0,
+                "stock_total": stock_detected,
+                "year": year,
+                "month": month,
+                "day": day
+            }
+            payloads.append(payload)
+
+    return payloads
+
 
 def aplicar_configuracion_entorno(entorno):
     """Aplica la configuración según el entorno especificado"""
@@ -468,15 +534,29 @@ class CapturadorRafaga:
             with open(json_path, 'r', encoding='utf-8') as f:
                 json_data = json.load(f)
 
+            # Generar payloads en nuevo formato para stock_check_dev
+            stock_payloads = format_stock_results(json_data, event_id)
+
+            # Guardar payloads como JSON
+            payloads_path = json_path.replace('.json', '_stock_payloads.json')
+            with open(payloads_path, 'w', encoding='utf-8') as f:
+                json.dump(stock_payloads, f, indent=2)
+            logging.info(f"📦 Payloads generados en: {payloads_path}")
+
+            # Imprimir payloads para debug
+            for payload in stock_payloads:
+                logging.info(f"📤 Payload: {json.dumps(payload)}")
+
             with open(csv_path, 'w', newline='', encoding='utf-8') as csvfile:
                 writer = csv.writer(csvfile)
                 writer.writerow(['event_id', 'product_id', 'product_name', 'count', 'timestamp', 'imagen'])
                 for nombre_archivo, datos in json_data.items():
                     timestamp_proc = datos['timestamp_procesamiento']
                     for producto, cantidad in datos['conteo'].items():
-                        product_id = PRODUCT_ID_MAP.get(producto)
-                        if product_id:
-                            writer.writerow([event_id, product_id, producto, cantidad, timestamp_proc, nombre_archivo])
+                        product_info = PRODUCT_ID_MAP.get(producto)
+                        if product_info:
+                            product_id, product_name = product_info
+                            writer.writerow([event_id, product_id, product_name, cantidad, timestamp_proc, nombre_archivo])
                         else:
                             logging.warning(f"⚠️ Producto no identificado (omitido): {producto}")
 
@@ -541,11 +621,76 @@ class CapturadorRafaga:
                         logging.error(f"❌ Error al insertar fila: {row} → {e}")
 
             conn.commit()
-            conn.close()
             logging.info(f"✅ Total filas insertadas en {tabla_completa}: {filas_insertadas}")
+
+            # Insertar en stock_check_dev con el nuevo formato
+            self.insertar_stock_check_dev(cursor, conn, stock_payloads)
+
+            conn.close()
 
         except Exception as e:
             logging.error(f"❌ Error en generar_y_subir_csv: {e}")
+            traceback.print_exc()
+
+    def insertar_stock_check_dev(self, cursor, conn, payloads):
+        """Inserta los payloads en la tabla stock_check_dev con el nuevo formato."""
+        try:
+            tabla_stock = "danone_proyecto.stock_check_dev"
+
+            # Crear tabla si no existe
+            cursor.execute(f"""
+                IF NOT EXISTS (SELECT * FROM INFORMATION_SCHEMA.TABLES
+                               WHERE TABLE_SCHEMA = 'danone_proyecto' AND TABLE_NAME = 'stock_check_dev')
+                BEGIN
+                    CREATE TABLE {tabla_stock} (
+                        id INT IDENTITY(1,1) PRIMARY KEY,
+                        event_id BIGINT NOT NULL,
+                        product_id INT NOT NULL,
+                        product_name NVARCHAR(100) NOT NULL,
+                        record_timestamp DATETIME NOT NULL,
+                        stock_detected INT NOT NULL,
+                        stock_estimated INT DEFAULT 0,
+                        stock_total INT NOT NULL,
+                        cooler_id INT NOT NULL,
+                        year INT NOT NULL,
+                        month INT NOT NULL,
+                        day INT NOT NULL,
+                        fecha_carga DATETIME DEFAULT GETDATE()
+                    )
+                END
+            """)
+            conn.commit()
+
+            filas_insertadas = 0
+            for payload in payloads:
+                try:
+                    cursor.execute(f"""
+                        INSERT INTO {tabla_stock}
+                        (event_id, product_id, product_name, record_timestamp, stock_detected,
+                         stock_estimated, stock_total, cooler_id, year, month, day)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        payload['event_id'],
+                        payload['product_id'],
+                        payload['product_name'],
+                        datetime.strptime(payload['record_timestamp'], '%Y-%m-%dT%H:%M:%S'),
+                        payload['stock_detected'],
+                        payload['stock_estimated'],
+                        payload['stock_total'],
+                        payload['cooler_id'],
+                        payload['year'],
+                        payload['month'],
+                        payload['day']
+                    ))
+                    filas_insertadas += 1
+                except Exception as e:
+                    logging.error(f"❌ Error al insertar en stock_check_dev: {payload} → {e}")
+
+            conn.commit()
+            logging.info(f"✅ Total filas insertadas en {tabla_stock}: {filas_insertadas}")
+
+        except Exception as e:
+            logging.error(f"❌ Error en insertar_stock_check_dev: {e}")
             traceback.print_exc()
 
     def eliminar_fotos_antiguas(self):
